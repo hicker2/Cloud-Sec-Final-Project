@@ -1,0 +1,126 @@
+---
+- name: Install and configure Gitea
+  hosts: workforceapps  
+  become: true
+
+  vars:
+    gitea_version: "1.24.7"
+    gitea_arch: "linux-arm64"
+    gitea_download_url: "https://dl.gitea.com/gitea/{{ gitea_version }}/gitea-{{ gitea_version }}-{{ gitea_arch }}"
+    gitea_binary_path: "/usr/local/bin/gitea"
+    gitea_systemd_unit_url: "https://raw.githubusercontent.com/go-gitea/gitea/refs/heads/release/v1.25/contrib/systemd/gitea.service"
+
+  tasks:
+    - name: Install required packages
+    # Equivalent to: sudo dnf install git -y
+      ansible.builtin.dnf:
+        name: git
+        state: present
+
+    - name: Create git group
+    # Equivalent to: sudo groupadd --system git
+      ansible.builtin.group:
+        name: git
+        system: yes
+
+    - name: Create git user
+    # Equivalent to: sudo adduser --system ... git
+      ansible.builtin.user:
+        name: git
+        comment: "Git Version Control"
+        shell: /bin/bash
+        group: git
+        home: /home/git
+        create_home: yes
+        system: yes
+
+    - name: Create Gitea data directories
+    # Equivalent to:
+    # sudo mkdir -p /var/lib/gitea/{custom,data,log}
+    # sudo chown -R git:git /var/lib/gitea/
+    # sudo chmod -R 750 /var/lib/gitea/
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: git
+        group: git
+        mode: "0750"
+      loop:
+        - /var/lib/gitea
+        - /var/lib/gitea/custom
+        - /var/lib/gitea/data
+        - /var/lib/gitea/log
+
+    - name: Ensure /etc/gitea exists with proper permissions
+    # Equivalent to:
+    # sudo mkdir /etc/gitea
+    # sudo chown root:git /etc/gitea
+    # sudo chmod 770 /etc/gitea
+      ansible.builtin.file:
+        path: /etc/gitea
+        state: directory
+        owner: root
+        group: git
+        mode: "0770"
+
+    - name: Download Gitea binary
+    # Equivalent to:
+    # wget https://dl.gitea.com/.../gitea-1.24.7-linux-arm64
+    # chmod +x ...
+    # sudo cp ... /usr/local/bin/gitea
+      ansible.builtin.get_url:
+        url: "{{ gitea_download_url }}"
+        dest: "{{ gitea_binary_path }}"
+        mode: "0755"
+
+    - name: Download systemd unit file for Gitea
+    # Equivalent to:
+    # sudo wget -O /etc/systemd/system/gitea.service <url>
+      ansible.builtin.get_url:
+        url: "{{ gitea_systemd_unit_url }}"
+        dest: /etc/systemd/system/gitea.service
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart gitea
+
+    - name: Ensure Gitea service is enabled and running
+    # Equivalent to:
+    # sudo systemctl enable gitea
+    # sudo systemctl start gitea
+      ansible.builtin.systemd:
+        name: gitea
+        enabled: yes
+        state: started
+
+    - name: Add cloudflared repo file
+    # Equivalent to:
+    # curl -fsSl https://pkg.cloudflare.com/cloudflared.repo | sudo tee /etc/yum.repos.d/cloudflared.repo
+      ansible.builtin.get_url:
+        url: https://pkg.cloudflare.com/cloudflared.repo
+        dest: /etc/yum.repos.d/cloudflared.repo
+        mode: "0644"
+
+    - name: Update package metadata (yum update equivalent)
+    # Equivalent to:
+    # sudo yum update
+      ansible.builtin.dnf:
+        name: "*"         # updates all packages
+        state: latest
+
+    - name: Install cloudflared
+    # Equivalent to:
+    # sudo yum install cloudflared
+      ansible.builtin.dnf:
+        name: cloudflared
+        state: present
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: yes
+
+    - name: Restart gitea
+      ansible.builtin.systemd:
+        name: gitea
+        state: restarted

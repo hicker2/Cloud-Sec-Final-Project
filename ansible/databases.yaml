@@ -1,0 +1,94 @@
+---
+- name: Configure PostgreSQL server on database instances
+  hosts: databases
+  become: true
+  gather_facts: true
+
+  vars:
+    # Outbound interface  
+    postgres_listen_address: "{{ ansible_default_ipv4.address }}"
+    postgres_app_user: appuser
+    postgres_app_password: "sup3rs3cr3t"
+    postgres_app_db: appdb
+
+  tasks:
+
+    - name: Install the latest version of postgres
+    # Equivalent to:
+    #   sudo dnf install postgresql16-server -y
+      ansible.builtin.dnf:
+        name:
+          - postgresql16-server
+          - python3-psycopg2   # needed for community.postgresql modules
+        state: latest
+
+    - name: Initialize PostgreSQL database (runs once)
+    # Equivalent to:
+    #   sudo postgresql-setup --initdb
+      ansible.builtin.command: "postgresql-setup --initdb"
+      args:
+        creates: /var/lib/pgsql/data/PG_VERSION
+
+    - name: Ensure PostgreSQL service is started and enabled
+    # Equivalent to:
+    #   sudo systemctl start postgresql
+    #   sudo systemctl enable postgresql
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Ensure application database user exists
+      community.postgresql.postgresql_user:
+        name: "{{ postgres_app_user }}"
+        password: "{{ postgres_app_password }}"
+        encrypted: true
+        state: present
+      become: true
+      become_user: postgres
+
+    - name: Ensure application database exists
+      community.postgresql.postgresql_db:
+        name: "{{ postgres_app_db }}"
+        owner: "{{ postgres_app_user }}"
+        encoding: "UTF8"
+        state: present
+      become: true
+      become_user: postgres
+
+    - name: Ensure app user has privileges on appdb
+      community.postgresql.postgresql_privs:
+        type: database
+        db: "{{ postgres_app_db }}"
+        roles: "{{ postgres_app_user }}"
+        privs: ALL
+        state: present
+      become: true
+      become_user: postgres
+
+    - name: Configure PostgreSQL listen_addresses
+      ansible.builtin.lineinfile:
+        path: /var/lib/pgsql/data/postgresql.conf
+        regexp: '^#?\s*listen_addresses\s*='
+        line: "listen_addresses = '{{ postgres_listen_address }}'"
+        state: present
+        backup: true       # optional, keeps a backup of the original
+      notify: Restart PostgreSQL
+
+    - name: Add pg_hba rule for application host
+      ansible.builtin.lineinfile:
+        path: /var/lib/pgsql/data/pg_hba.conf
+        insertafter: EOF
+        regexp: "^host\\s+{{ postgres_app_db }}\\s+{{ postgres_app_user }}\\s+{{ postgres_app_cidr }}\\s+scram-sha-256$"
+        line: "host    {{ postgres_app_db }}    {{ postgres_app_user }}    {{ postgres_app_cidr }}    scram-sha-256"
+        state: present
+      notify: Restart PostgreSQL
+      become: true
+      become_user: postgres
+
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted

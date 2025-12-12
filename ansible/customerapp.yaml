@@ -1,0 +1,206 @@
+---
+- name: Install and configure customerapp Django service
+  hosts: customerapps    
+  become: true
+
+  vars:
+    service_user: "ec2-user"
+    service_group: "ec2-user"
+    home_dir: "/home/{{ service_user }}"
+    app_name: "customerapp"
+    app_tgz_url: "https://itws4961.com/downloads/customerapp.tar.gz"
+    app_tgz_name: "customerapp.tar.gz"
+    app_dir: "{{ home_dir }}/{{ app_name }}"
+    env_file: "{{ app_dir }}/project.env"
+    systemd_unit_name: "gunicorn-myproject.service"
+    systemd_unit_path: "/etc/systemd/system/{{ systemd_unit_name }}"
+    py_executable: "python3.11"
+    gunicorn_bin: "{{ home_dir }}/.local/bin/gunicorn"
+    db_password: "sup3rs3cr3t"
+
+
+  tasks:
+    # ---- Sanity / preflight ----
+    - name: Check that service user exists
+    # Mirrors the script's "ERROR: User ec2-user does not exist"
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ service_user }}"
+      register: service_user_getent
+
+    - name: Fail if service user is missing
+      ansible.builtin.fail:
+        msg: "Service user '{{ service_user }}' must already exist on the system."
+      when: service_user_getent is failed or
+            (service_user_getent is succeeded and
+             (service_user_getent.ansible_facts.getent_passwd | length) == 0)
+
+    # ---- 1) OS dependencies ----
+    - name: Install OS dependencies (gcc, Python, libpq, etc.)
+      ansible.builtin.dnf:
+        name:
+          - gcc
+          - postgresql16
+          - "{{ py_executable }}"
+          - "{{ py_executable }}-pip"
+          - "{{ py_executable }}-devel"
+          - libpq-devel
+        state: present
+
+    - name: Create pip3.11 wrapper script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/pip3.11
+        mode: '0755'
+        content: |
+          #!/usr/bin/env bash
+          exec /usr/bin/python3.11 -m pip "$@"
+
+    # ---- 2) Download installer tarball ----
+    - name: Download customerapp tarball
+      ansible.builtin.get_url:
+        url: "{{ app_tgz_url }}"
+        dest: "/tmp/{{ app_tgz_name }}"
+        mode: "0644"
+
+    # ---- 3) Extract into home dir ----
+    - name: Ensure app directory parent exists
+      ansible.builtin.file:
+        path: "{{ home_dir }}"
+        state: directory
+        owner: "{{ service_user }}"
+        group: "{{ service_group }}"
+        mode: "0755"
+
+    - name: Extract customerapp tarball into {{ home_dir }}
+      ansible.builtin.unarchive:
+        src: "/tmp/{{ app_tgz_name }}"
+        dest: "{{ home_dir }}"
+        remote_src: true
+        creates: "{{ app_dir }}"
+
+    - name: Set ownership and permissions on app directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        recurse: true
+        owner: "{{ service_user }}"
+        group: "{{ service_group }}"
+        mode: "u=rwX,g=rX,o="
+
+    # ---- 4) Python requirements (user-local) ----
+    - name: Upgrade pip/wheel/setuptools for app python (user-local)
+      become_user: "{{ service_user }}"
+      ansible.builtin.pip:
+        name:
+          - pip
+          - wheel
+          - setuptools
+        state: latest
+        executable: /usr/local/bin/pip3.11
+        extra_args: "--user"
+
+    - name: Ensure gunicorn is installed (user-local)
+      become_user: "{{ service_user }}"
+      ansible.builtin.pip:
+        name: gunicorn
+        state: latest
+        executable: /usr/local/bin/pip3.11
+        extra_args: "--user"
+
+    - name: Install app requirements from requirements.txt (if present)
+      become_user: "{{ service_user }}"
+      ansible.builtin.pip:
+        requirements: "{{ app_dir }}/requirements.txt"
+        executable: /usr/local/bin/pip3.11
+        extra_args: "--user"
+      register: pip_requirements_result
+      failed_when: pip_requirements_result is failed and
+                   "Could not open requirements file" not in (pip_requirements_result.msg | default(""))
+
+    # ---- 5) Write project.env with DB settings ----
+    - name: Ensure app directory exists (for env file)
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ service_user }}"
+        group: "{{ service_group }}"
+        mode: "0755"
+
+    - name: Create project.env with DB settings
+      ansible.builtin.copy:
+        dest: "{{ env_file }}"
+        owner: "{{ service_user }}"
+        group: "{{ service_group }}"
+        mode: "0640"
+        content: |
+          DB_HOST={{ db_host }}
+          DB_PASSWORD={{ db_password }}
+
+    # ---- 6) Create systemd service ----
+    - name: Assert that gunicorn binary exists
+      ansible.builtin.stat:
+        path: "{{ gunicorn_bin }}"
+      register: gunicorn_stat
+
+    - name: Fail if gunicorn binary is missing
+      ansible.builtin.fail:
+        msg: "Gunicorn not found at {{ gunicorn_bin }} – ensure pip installed it with --user for {{ service_user }}."
+      when: not gunicorn_stat.stat.exists or not gunicorn_stat.stat.executable
+
+    - name: Create systemd unit for gunicorn-myproject
+      ansible.builtin.copy:
+        dest: "{{ systemd_unit_path }}"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Gunicorn for Django myproject
+          After=network.target
+
+          [Service]
+          Type=notify
+          User={{ service_user }}
+          Group={{ service_group }}
+          WorkingDirectory={{ app_dir }}
+          EnvironmentFile={{ env_file }}
+          ExecStart={{ gunicorn_bin }} \
+                    --workers 3 \
+                    --bind 0.0.0.0:8000 \
+                    --access-logfile - \
+                    --error-logfile - \
+                    customerapp.wsgi:application
+
+          ExecReload=/bin/kill -s HUP $MAINPID
+          Restart=always
+          RestartSec=2
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart gunicorn-myproject
+
+    # ---- 7) Enable and start service ----
+    - name: Enable and start gunicorn-myproject service
+      ansible.builtin.systemd:
+        name: "{{ systemd_unit_name }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ---- 8) Perform database migration ----
+    - name: Run Django database migrations
+      become_user: "{{ service_user }}"
+      ansible.builtin.command: "{{ py_executable }} manage.py migrate --noinput"
+      args:
+        chdir: "{{ app_dir }}"
+      environment:
+        DB_HOST: "{{ db_host }}"
+        DB_PASSWORD: "{{ db_password }}"
+      throttle: 1
+
+  handlers:
+    - name: Restart gunicorn-myproject
+      ansible.builtin.systemd:
+        name: "{{ systemd_unit_name }}"
+        state: restarted
+        daemon_reload: true
